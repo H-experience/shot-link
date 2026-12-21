@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""ShareX-style: drag a region -> upload -> link in the clipboard. No account needed.
+Every picture is kept in ~/Pictures/Screenshots; the links go to links.txt there.
+Usage: shot-link            select a region
+       shot-link FILE       upload an existing picture
+How long links live: ~/.config/shot-link/keep = 1h, 12h, 24h, 72h (litterbox.catbox.moe, deletes itself)
+                     or "forever" (catbox.moe; without an account such uploads can't be deleted)"""
+import fcntl, os, shutil, subprocess, sys, time
+
+if len(sys.argv) > 1 and sys.argv[1] in ('-h', '--help'): sys.exit(print(__doc__))
+try: import gi
+except ImportError: sys.exit('shot-link needs the Python GTK 3 bindings (Debian: python3-gi gir1.2-gtk-3.0)')
+gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+def keep_for():
+    k = os.environ.get('SHOT_KEEP', '')
+    try: k = k or open(os.path.expanduser('~/.config/shot-link/keep')).read().strip()
+    except OSError: pass
+    return k if k in ('1h', '12h', '24h', '72h', 'forever') else '72h'
+
+DIR = os.path.expanduser('~/Pictures/Screenshots'); os.makedirs(DIR, exist_ok=True)
+
+def need(program, package):
+    if not shutil.which(program): fail(f'{program} is missing (Debian: apt install {package})')
+
+def fail(text):
+    notify('Screenshot failed', text, 'dialog-error', 8000); sys.exit('shot-link: ' + text)
+
+def notify(title, text, icon='applets-screenshooter', ms=4000):
+    if shutil.which('notify-send'): subprocess.run(['notify-send', '-a', 'Screenshot', '-i', icon, '-t', str(ms), title, text], check=False)
+
+def capture():
+    lock = open(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'shot-link.lock'), 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: sys.exit(0)                      # a selection is already open
+    path = os.path.join(DIR, time.strftime('%Y-%m-%d_%H-%M-%S.png'))
+    subprocess.run(['xfce4-screenshooter', '-r', '-s', path], check=False)
+    lock.close()
+    if not os.path.exists(path): sys.exit(0)         # cancelled with Esc
+    return path
+
+def upload(path):
+    keep = keep_for()
+    url = 'https://catbox.moe/user/api.php' if keep == 'forever' else 'https://litterbox.catbox.moe/resources/internals/api.php'
+    args = ['curl', '-sS', '-m', '60', '--form-string', 'reqtype=fileupload']
+    if keep != 'forever': args += ['--form-string', f'time={keep}']
+    quoted = path.replace('\\', '\\\\').replace('"', '\\"')
+    r = subprocess.run(args + ['-F', f'fileToUpload=@"{quoted}"', url], capture_output=True, text=True)
+    out = r.stdout.strip()
+    if out.startswith('https://') and ' ' not in out: return (out, keep), None
+    return None, (r.stderr.strip() or out or 'no answer')[:200]
+
+def own_clipboard(fill):
+    """X11 clipboards live in a process: stay in the background until something else is copied."""
+    if os.fork(): return
+    os.setsid()
+    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); fill(cb)
+    cb.connect('owner-change', lambda c, e: Gtk.main_quit() if c.get_owner() is None and time.time() - t0 > 1 else None)
+    t0 = time.time(); Gtk.main(); os._exit(0)
+
+need('curl', 'curl')
+if len(sys.argv) > 1:
+    path = os.path.abspath(sys.argv[1])
+    if not os.path.isfile(path): fail(f'no such file: {path}')
+else:
+    need('xfce4-screenshooter', 'xfce4-screenshooter')
+    path = capture()
+data, err = upload(path)
+if data:
+    link, keep = data
+    with open(os.path.join(DIR, 'links.txt'), 'a') as f:
+        f.write(f"{time.strftime('%F %T')}  {link}  keeps: {keep}  {os.path.basename(path)}\n")
+    print(link)
+    notify('Link copied', link + ('' if keep == 'forever' else f'\nexpires after {keep}'))
+    sys.stdout.flush(); own_clipboard(lambda cb: cb.set_text(link, -1))
+else:
+    print('upload failed:', err, file=sys.stderr)
+    notify('Upload failed, picture copied instead', err, 'dialog-error', 8000)
+    own_clipboard(lambda cb: cb.set_image(GdkPixbuf.Pixbuf.new_from_file(path)))
