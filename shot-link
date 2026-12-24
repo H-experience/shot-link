@@ -1,80 +1,531 @@
 #!/usr/bin/env python3
-"""ShareX-style: drag a region -> upload -> link in the clipboard. No account needed.
-Every picture is kept in ~/Pictures/Screenshots; the links go to links.txt there.
-Usage: shot-link            select a region
-       shot-link FILE       upload an existing picture
-How long links live: ~/.config/shot-link/keep = 1h, 12h, 24h, 72h (litterbox.catbox.moe, deletes itself)
-                     or "forever" (catbox.moe; without an account such uploads can't be deleted)"""
-import fcntl, os, shutil, subprocess, sys, time
+"""Screenshots that stay on your PC, and links only when you want them.
 
-if len(sys.argv) > 1 and sys.argv[1] in ('-h', '--help'): sys.exit(print(__doc__))
+  shot-link                 drag a region; the file path goes to the clipboard
+  shot-link --app           open the Screenshots window (thumbnails, upload, copy)
+  shot-link --upload FILE   upload a picture; the link goes to the clipboard
+  shot-link --copy FILE     copy the picture itself
+
+Pictures are kept in ~/Pictures/Screenshots; the links are listed in links.txt there.
+How long links live: ~/.config/shot-link/keep or SHOT_KEEP = 1h, 12h, 24h, 72h, tmpfiles or forever."""
+import fcntl, json, os, queue, re, shlex, shutil, subprocess, sys, threading, time
+
+DIR = os.path.expanduser('~/Pictures/Screenshots')
+LINKS = os.path.join(DIR, 'links.txt')
+CONFIG = os.path.expanduser('~/.config/shot-link/keep')
+SELF = os.path.realpath(__file__)
+TYPES = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+# key: (label, seconds or None, service)
+KEEP = {'1h': ('1 hour', 3600, 'Litterbox'), '12h': ('12 hours', 43200, 'Litterbox'), '24h': ('1 day', 86400, 'Litterbox'),
+        '72h': ('3 days', 259200, 'Litterbox'), 'tmpfiles': ('2 days', 172800, 'tmpfiles.org'), 'forever': ('Forever', None, 'Catbox')}
+
+if __name__ == '__main__' and sys.argv[1:2] in (['-h'], ['--help']): sys.exit(print(__doc__))
 try: import gi
 except ImportError: sys.exit('shot-link needs the Python GTK 3 bindings (Debian: python3-gi gir1.2-gtk-3.0)')
 gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
-def keep_for():
+
+# ---------- settings and links ----------
+
+def get_keep():
     k = os.environ.get('SHOT_KEEP', '')
-    try: k = k or open(os.path.expanduser('~/.config/shot-link/keep')).read().strip()
-    except OSError: pass
-    return k if k in ('1h', '12h', '24h', '72h', 'forever') else '72h'
+    if k and k not in KEEP: fail(f'SHOT_KEEP={k} is not one of: ' + ', '.join(KEEP))
+    try: k = k or open(CONFIG).read().strip()
+    except (OSError, UnicodeError): pass
+    return k if k in KEEP else '72h'
 
-DIR = os.path.expanduser('~/Pictures/Screenshots'); os.makedirs(DIR, exist_ok=True)
+def set_keep(k):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, 'w') as f: f.write(k + '\n')
+
+def works(link): return bool(link) and (link[1] is None or link[1] > time.time())
+
+def read_links():
+    """{file name: (link, when it expires or None)}, the newest link of each picture that still works."""
+    out = {}
+    try: lines = open(LINKS, errors='surrogateescape').read().splitlines()
+    except OSError: return out
+    for line in lines:
+        m = re.match(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  (https://\S+)  keeps: (\S+)  (.+)$', line)
+        if not m or m[3] not in KEEP: continue
+        try: made = time.mktime(time.strptime(m[1], '%Y-%m-%d %H:%M:%S'))
+        except (ValueError, OverflowError): continue
+        life = KEEP[m[3]][1]; new = (m[2], made + life if life else None)
+        if works(new) or not works(out.get(m[4])): out[m[4]] = new
+    return out
+
+def upload(path, keep):
+    """-> (link, None) or (None, what went wrong). The file's own name is not sent."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in TYPES: return None, 'Only pictures can be uploaded: ' + ', '.join(t[1:] for t in TYPES)
+    part = f'@-;filename=screenshot{ext}'
+    if keep == 'tmpfiles':
+        args = ['-F', 'file=' + part, '--form-string', f'expire={KEEP[keep][1]}', 'https://tmpfiles.org/api/v1/upload']
+    elif keep == 'forever':
+        args = ['--form-string', 'reqtype=fileupload', '-F', 'fileToUpload=' + part, 'https://catbox.moe/user/api.php']
+    else:
+        args = ['--form-string', 'reqtype=fileupload', '--form-string', f'time={keep}', '-F', 'fileToUpload=' + part,
+                'https://litterbox.catbox.moe/resources/internals/api.php']
+    try:
+        with open(path, 'rb') as f:
+            r = subprocess.run(['curl', '-sS', '-m', '90', '-w', '\n%{http_code}', *args], stdin=f, capture_output=True, text=True, errors='replace')
+    except FileNotFoundError as e: return None, 'curl is missing.' if e.filename == 'curl' else 'The picture was deleted before it could be uploaded.'
+    except OSError as e: return None, str(e)
+    body, _, code = r.stdout.rpartition('\n'); body = body.strip()
+    if r.returncode: return None, re.sub(r'^curl: \(\d+\) ', '', r.stderr.strip())[:200] or 'no answer'
+    if keep == 'tmpfiles':
+        try: body = json.loads(body)['data']['url'].replace('http://', 'https://', 1)
+        except (ValueError, KeyError, TypeError, AttributeError): body = body if code != '200' else ''
+    if code == '200' and re.fullmatch(r'https://\S+', body):
+        try:
+            name = os.path.basename(path) if os.path.dirname(path) == DIR else path
+            with open(LINKS, 'a', errors='surrogateescape') as f: f.write(f"{time.strftime('%F %T')}  {body}  keeps: {keep}  {name}\n")
+        except (OSError, UnicodeError): pass
+        return body, None
+    if code.startswith('5'): return None, f'{KEEP[keep][2]} has problems right now (error {code}). Try again later or choose another service.'
+    return None, f'{KEEP[keep][2]} said no (error {code}): ' + (body[:120] if '<' not in body else 'no reason given')
+
+
+# ---------- clipboard and notifications ----------
+
+def hold_clipboard(kind, value):
+    """X11 clipboards live in a process: a separate one stays in the background until something else is copied."""
+    p = subprocess.Popen([sys.executable, SELF, '--hold-' + kind, value], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    ready = p.stdout.readline(); p.stdout.close()    # it says when the clipboard is ready
+    if not ready: fail("Can't copy: " + value)
+
+def own_clipboard():
+    w = Gdk.selection_owner_get(Gdk.SELECTION_CLIPBOARD)
+    return w is not None and w.get_window_type() != Gdk.WindowType.FOREIGN
+
+def cmd_hold(kind, value):
+    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    if kind == 'picture': cb.set_image(GdkPixbuf.Pixbuf.new_from_file(value))
+    else: cb.set_text(value, -1)
+    Gdk.Display.get_default().sync()
+    cb.connect('owner-change', lambda *_: own_clipboard() or Gtk.main_quit())
+    null = os.open(os.devnull, os.O_RDWR); print('ready', flush=True); os.dup2(null, 1)
+    Gtk.main()
+
+def notify(title, text, icon='shot-link', ms=5000, actions=()):
+    """Shows a notification; returns the button that was clicked, or ''."""
+    if not shutil.which('notify-send'): return ''
+    args = ['notify-send', '-a', 'Screenshots', '-i', icon, '-t', str(ms)]
+    for a in (args + [f'--action={k}={v}' for k, v in actions], args):     # old versions don't know buttons
+        r = subprocess.run(a + ['--', title, GLib.markup_escape_text(text)], capture_output=True, text=True)
+        if r.returncode == 0 or not actions: return r.stdout.strip()
+    return ''
+
+def fail(text):
+    print('shot-link:', text, file=sys.stderr)
+    notify('Screenshot problem', text, 'dialog-error', 8000); sys.exit(1)
 
 def need(program, package):
     if not shutil.which(program): fail(f'{program} is missing (Debian: apt install {package})')
 
-def fail(text):
-    notify('Screenshot failed', text, 'dialog-error', 8000); sys.exit('shot-link: ' + text)
 
-def notify(title, text, icon='applets-screenshooter', ms=4000):
-    if shutil.which('notify-send'): subprocess.run(['notify-send', '-a', 'Screenshot', '-i', icon, '-t', str(ms), title, text], check=False)
+# ---------- commands ----------
 
 def capture():
+    """Drag a region. -> path, or None if cancelled."""
+    need('xfce4-screenshooter', 'xfce4-screenshooter')
     lock = open(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'shot-link.lock'), 'w')
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError: sys.exit(0)                      # a selection is already open
+    except OSError: return None                      # a selection is already open
     path = os.path.join(DIR, time.strftime('%Y-%m-%d_%H-%M-%S.png'))
-    subprocess.run(['xfce4-screenshooter', '-r', '-s', path], check=False)
+    subprocess.run(['xfce4-screenshooter', '-r', '-s', path], check=False, close_fds=True)
     lock.close()
-    if not os.path.exists(path): sys.exit(0)         # cancelled with Esc
-    return path
+    return path if os.path.exists(path) else None
 
-def upload(path):
-    keep = keep_for()
-    url = 'https://catbox.moe/user/api.php' if keep == 'forever' else 'https://litterbox.catbox.moe/resources/internals/api.php'
-    args = ['curl', '-sS', '-m', '60', '--form-string', 'reqtype=fileupload']
-    if keep != 'forever': args += ['--form-string', f'time={keep}']
-    quoted = path.replace('\\', '\\\\').replace('"', '\\"')
-    r = subprocess.run(args + ['-F', f'fileToUpload=@"{quoted}"', url], capture_output=True, text=True)
-    out = r.stdout.strip()
-    if out.startswith('https://') and ' ' not in out: return (out, keep), None
-    return None, (r.stderr.strip() or out or 'no answer')[:200]
-
-def own_clipboard(fill):
-    """X11 clipboards live in a process: stay in the background until something else is copied."""
-    if os.fork(): return
-    os.setsid()
-    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); fill(cb)
-    cb.connect('owner-change', lambda c, e: Gtk.main_quit() if c.get_owner() is None and time.time() - t0 > 1 else None)
-    t0 = time.time(); Gtk.main(); os._exit(0)
-
-need('curl', 'curl')
-if len(sys.argv) > 1:
-    path = os.path.abspath(sys.argv[1])
-    if not os.path.isfile(path): fail(f'no such file: {path}')
-else:
-    need('xfce4-screenshooter', 'xfce4-screenshooter')
+def cmd_capture(quiet=False):
     path = capture()
-data, err = upload(path)
-if data:
-    link, keep = data
-    with open(os.path.join(DIR, 'links.txt'), 'a') as f:
-        f.write(f"{time.strftime('%F %T')}  {link}  keeps: {keep}  {os.path.basename(path)}\n")
-    print(link)
-    notify('Link copied', link + ('' if keep == 'forever' else f'\nexpires after {keep}'))
-    sys.stdout.flush(); own_clipboard(lambda cb: cb.set_text(link, -1))
-else:
-    print('upload failed:', err, file=sys.stderr)
-    notify('Upload failed, picture copied instead', err, 'dialog-error', 8000)
-    own_clipboard(lambda cb: cb.set_image(GdkPixbuf.Pixbuf.new_from_file(path)))
+    if not path: return
+    hold_clipboard('text', path); print(path, flush=True)
+    if quiet: return
+    what = notify('Path copied', path, path, 7000, [('upload', 'Upload'), ('copy', 'Copy picture'), ('app', 'Show all')])
+    if what == 'upload': cmd_upload(path)
+    elif what == 'copy': hold_clipboard('picture', path)
+    elif what == 'app': os.execv(sys.executable, [sys.executable, SELF, '--app'])
+
+def cmd_upload(path):
+    need('curl', 'curl')
+    keep = get_keep(); link, err = upload(path, keep)
+    if err: fail('Upload failed. ' + err)
+    hold_clipboard('text', link); print(link, flush=True)
+    notify('Link copied', link + ('' if keep == 'forever' else f'\nworks for {KEEP[keep][0]}'))
+
+
+# ---------- the Screenshots window ----------
+
+THUMB_W, THUMB_H = 176, 110
+
+def day_name(t):
+    d, now = time.localtime(t), time.localtime()
+    if d[:3] == now[:3]: return 'Today'
+    if d[:3] == time.localtime(time.time() - 86400)[:3]: return 'Yesterday'
+    return time.strftime('%a %-d %b' if d[0] == now[0] else '%-d %b %Y', d)
+
+def left(expires):
+    if expires is None: return 'no expiry'
+    s = expires - time.time()
+    if s <= 0: return 'expired'
+    return f'{int(s // 86400)} days left' if s >= 172800 else f'{int(s // 3600)} h left' if s >= 3600 else f'{max(1, int(s // 60))} min left'
+
+def frame(pix):
+    """Puts a picture on a fixed-size tile, so all thumbnails line up."""
+    tile = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, THUMB_W, THUMB_H); tile.fill(0)
+    if not pix: return tile
+    w, h = min(pix.get_width(), THUMB_W - 2), min(pix.get_height(), THUMB_H - 2)
+    x, y = (THUMB_W - w) // 2, (THUMB_H - h) // 2
+    tile.new_subpixbuf(x - 1, y - 1, w + 2, h + 2).fill(0x808080ff)
+    tile.new_subpixbuf(x, y, w, h).fill(0xffffffff)
+    pix.composite(tile, x, y, w, h, x, y, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+    return tile
+
+def load(path, w, h):
+    """Loads a picture no larger than w x h; small pictures keep their size. None if it can't be read."""
+    try:
+        _, iw, ih = GdkPixbuf.Pixbuf.get_file_info(path)
+        if 0 < iw <= w and 0 < ih <= h: return GdkPixbuf.Pixbuf.new_from_file(path)
+        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, True)
+    except GLib.Error: return None
+
+NAME, PATH, PIX, TEXT = range(4)
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Screenshots', icon_name='shot-link')
+        self.set_default_size(980, 640)
+        self.links, self.known, self.busy, self.capturing, self.closed, self.big = {}, {}, set(), False, False, None
+        self.wanted = queue.PriorityQueue(); self.thumbs = {}; self.rescan_id = 0; self.message_id = 0; self.done, self.failed, self.gone = [], [], False
+        self.connect('destroy', self.stop)
+        keys = Gtk.AccelGroup(); self.add_accel_group(keys)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); self.add(box)
+
+        try: self.broken = Gtk.IconTheme.get_default().load_icon('image-missing', 48, 0)
+        except GLib.Error: self.broken = None
+
+        # what can be done: (id, label, icon, shortcut, function, needs a selection)
+        self.actions = {}
+        todo = [('new', 'New screenshot', 'applets-screenshooter', '<Control>n', self.take, False), None,
+                ('upload', 'Upload', 'shot-link-upload', '<Control>u', self.upload, True),
+                ('link', 'Copy link', 'insert-link', '<Control>l', self.copy_link, True), None,
+                ('path', 'Copy path', 'edit-copy', '<Control>c', self.copy_path, True),
+                ('picture', 'Copy picture', 'image-x-generic', '<Control><Shift>c', self.copy_picture, True), None,
+                ('open', 'Open', 'document-open', 'Return', self.open, True),
+                ('delete', 'Delete', 'edit-delete', 'Delete', self.delete, True)]
+        bar = Gtk.Toolbar(toolbar_style=Gtk.ToolbarStyle.BOTH, icon_size=Gtk.IconSize.LARGE_TOOLBAR); bar.set_show_arrow(True)
+        self.menu = Gtk.Menu(); self.menu.attach_to_widget(self, None)
+        theme = Gtk.IconTheme.get_default()
+        for t in todo:
+            if not t:
+                bar.insert(Gtk.SeparatorToolItem(), -1); self.menu.append(Gtk.SeparatorMenuItem()); continue
+            key, label, icon, accel, run, needs = t
+            if not theme.has_icon(icon): icon = {'shot-link-upload': 'go-up', 'insert-link': 'emblem-symbolic-link'}.get(icon, icon)
+            k, mods = Gtk.accelerator_parse(accel)
+            b = Gtk.ToolButton(label=label, icon_name=icon, tooltip_text=f'{label} ({Gtk.accelerator_get_label(k, mods)})')
+            b.connect('clicked', lambda _, f=run: f()); bar.insert(b, -1)
+            m = Gtk.MenuItem(label=label); m.connect('activate', lambda _, f=run: f())
+            if key != 'open': m.add_accelerator('activate', keys, k, mods, Gtk.AccelFlags.VISIBLE)   # Return already opens in the list
+            self.menu.append(m); self.actions[key] = (b, m, needs)
+        self.menu.show_all(); box.pack_start(bar, False, False, 0)
+
+        # upload settings
+        row = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_top=4, margin_bottom=6)
+        row.pack_start(Gtk.Label(label='Upload to:'), False, False, 0)
+        self.keep = Gtk.ComboBoxText()
+        for k, (label, _, service) in KEEP.items(): self.keep.append(k, f'{service}, {label.lower()}')
+        self.keep.set_active_id(get_keep()); row.pack_start(self.keep, False, False, 0)
+        self.hint = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END); row.pack_start(self.hint, True, True, 4)
+        self.keep.connect('changed', self.keep_changed); self.keep_changed(self.keep, save=False)
+        self.show_what = Gtk.ComboBoxText()
+        for k, label in (('7', 'Last 7 days'), ('30', 'Last 30 days'), ('all', 'All'), ('up', 'With a link')): self.show_what.append(k, label)
+        self.show_what.set_active_id('30'); self.show_what.connect('changed', lambda _: self.rescan())
+        row.pack_end(self.show_what, False, False, 0); row.pack_end(Gtk.Label(label='Show:'), False, False, 0)
+        box.pack_start(row, False, False, 0)
+
+        # thumbnails on the left, the chosen one large on the right
+        self.store = Gtk.ListStore(str, str, GdkPixbuf.Pixbuf, str)
+        self.view = Gtk.IconView(model=self.store, selection_mode=Gtk.SelectionMode.MULTIPLE,
+                                 item_padding=5, margin=6, row_spacing=2, column_spacing=2, activate_on_single_click=False)
+        cell = Gtk.CellRendererPixbuf(); self.view.pack_start(cell, False); self.view.add_attribute(cell, 'pixbuf', PIX)
+        cell = Gtk.CellRendererText(alignment=Pango.Alignment.CENTER, xalign=.5, ypad=2, width=THUMB_W)
+        self.view.pack_start(cell, False); self.view.add_attribute(cell, 'text', TEXT)
+        self.view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+        self.view.drag_source_add_uri_targets()
+        self.view.connect('drag-data-get', lambda _w, _c, data, _i, _t: data.set_uris([GLib.filename_to_uri(p) for p in self.selected()]))
+        self.view.connect('selection-changed', lambda _: self.refresh())
+        self.view.connect('item-activated', lambda *_: self.open())
+        self.view.connect('button-press-event', self.right_click); self.view.connect('popup-menu', self.menu_key)
+        scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN); scroll.add(self.view); scroll.set_size_request(220, -1); scroll.set_overlay_scrolling(False)
+        self.empty = Gtk.Label(justify=Gtk.Justification.CENTER, no_show_all=True)
+        over = Gtk.Overlay(); over.add(scroll); over.add_overlay(self.empty); over.set_overlay_pass_through(self.empty, True)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=4)
+        well = Gtk.Frame(shadow_type=Gtk.ShadowType.IN); self.canvas = Gtk.DrawingArea(); self.canvas.set_size_request(260, 180)
+        self.canvas.connect('draw', self.draw_big); well.add(self.canvas); side.pack_start(well, True, True, 0)
+        self.info = Gtk.Label(xalign=0, selectable=True, can_focus=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=30)
+        self.info.connect('activate-link', self.follow); side.pack_start(self.info, False, False, 0)
+        pane = Gtk.Paned(margin_start=6, margin_end=6); pane.pack1(over, True, False); pane.pack2(side, False, False); pane.set_position(600)
+        box.pack_start(pane, True, True, 0)
+
+        foot = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_top=4, margin_bottom=4)
+        foot.set_size_request(-1, 20); self.spin = Gtk.Spinner(); foot.pack_start(self.spin, False, False, 0)
+        self.status = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, selectable=False); foot.pack_start(self.status, True, True, 0)
+        box.pack_start(foot, False, False, 0)
+
+        self.connect('delete-event', self.closing); self.connect('focus-in-event', lambda *_: self.later())
+        self.monitor = Gio.File.new_for_path(DIR).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.monitor.connect('changed', lambda *_: self.later())
+        self.minute_id = GLib.timeout_add_seconds(60, lambda: self.rescan() or True)      # "Today" and "x h left" move on
+        threading.Thread(target=self.make_thumbs, daemon=True).start()
+        self.rescan(); self.show_all(); self.spin.hide(); self.view.grab_focus()
+
+    # --- the list ---
+
+    def later(self):
+        """Many file events in a row become one update."""
+        if self.gone: return False
+        if self.rescan_id: GLib.source_remove(self.rescan_id)
+        self.rescan_id = GLib.timeout_add(250, self.rescan)
+        return False
+
+    def rescan(self):
+        self.rescan_id = 0
+        self.links = read_links(); show = self.show_what.get_active_id()
+        oldest = time.time() - int(show) * 86400 if show.isdigit() else 0
+        found = []
+        with os.scandir(DIR) as it:
+            for e in it:
+                try:
+                    if not e.name.lower().endswith(TYPES) or not e.is_file(): continue
+                    e.name.encode(); s = e.stat()
+                except (OSError, UnicodeError): continue
+                if s.st_size and s.st_mtime >= oldest and (show != 'up' or self.alive(e.name)): found.append((s.st_mtime, e.name, e.path, s.st_size))
+        found.sort(reverse=True)
+        names = [f[1] for f in found]; old = [r[NAME] for r in self.store]
+        if names != old:
+            chosen = self.view.get_selected_items(); at = min((p.get_indices()[0] for p in chosen), default=0)
+            follow = not old or self.capturing or (len(chosen) == 1 and at == 0)      # stay on the newest one, unless something else is chosen
+            wanted = set(names)
+            for i in range(len(old) - 1, -1, -1):
+                if old[i] not in wanted: self.store.remove(self.store.get_iter(i))
+            rest = [r[NAME] for r in self.store]; there = set(rest)
+            if rest != [n for n in names if n in there]: self.store.clear(); there = set()
+            for i, (t, name, path, size) in enumerate(found):
+                if name not in there: self.store.insert(i, [name, path, self.thumbs.get(path) or frame(None), ''])
+            if found and names[0] not in old and follow: self.choose(0)
+            elif found and not self.view.get_selected_items(): self.choose(min(at, len(found) - 1))
+        for r, (t, name, path, size) in zip(self.store, found):
+            link = self.links.get(name); alive = self.alive(name)
+            text = f"{day_name(t)} {time.strftime('%H:%M', time.localtime(t))}\n" + ('uploading...' if path in self.busy else f'link, {left(link[1])}' if alive else ' ')
+            if r[TEXT] != text: r[TEXT] = text
+            if self.known.get(path) != (t, size): self.known[path] = (t, size); self.wanted.put((-t, path))
+        self.empty.set_text('' if found else 'No picture has a working link.' if show == 'up' else 'Nothing here yet.\nClick "New screenshot" and drag a region.')
+        self.empty.set_visible(not found); self.refresh()
+        return False
+
+    def choose(self, i):
+        path = Gtk.TreePath(i); self.view.unselect_all(); self.view.select_path(path)
+        self.view.set_cursor(path, None, False); self.view.scroll_to_path(path, False, 0, 0)
+
+    def make_thumbs(self):
+        while True:
+            _, path = self.wanted.get(); pix = frame(load(path, THUMB_W - 2, THUMB_H - 2) or self.broken)
+            GLib.idle_add(self.thumb_ready, path, pix)
+
+    def thumb_ready(self, path, pix):
+        self.thumbs[path] = pix
+        for r in self.store:
+            if r[PATH] == path: r[PIX] = pix
+        return False
+
+    def selected(self):
+        return [self.store[p][PATH] for p in sorted(self.view.get_selected_items(), key=lambda p: p.get_indices()[0])]
+
+    def alive(self, name):
+        return works(self.links.get(name))
+
+    def live_links(self, paths): return [self.links[n][0] for n in map(os.path.basename, paths) if self.alive(n)]
+
+    def refresh(self):
+        """Buttons, the large picture and the text below it follow the selection."""
+        paths = self.selected(); links = self.live_links(paths)
+        for key, (b, m, needs) in self.actions.items():
+            on = not needs or bool(paths)
+            if key == 'link': on = bool(links)
+            if key == 'picture': on = len(paths) == 1
+            if key == 'upload': on = on and not all(p in self.busy for p in paths)
+            if key == 'delete': on = on and not any(p in self.busy for p in paths)
+            if key == 'new': on = not self.capturing
+            b.set_sensitive(on); m.set_sensitive(on)
+        path = paths[0] if paths else None; self.canvas.queue_draw()
+        esc = GLib.markup_escape_text
+        if len(paths) == 1:
+            _, w, h = GdkPixbuf.Pixbuf.get_file_info(path)
+            try: size = GLib.format_size(os.path.getsize(path))
+            except OSError: size = 'gone'
+            text = f'<b>{esc(os.path.basename(path))}</b>\n' + (f'{w} x {h}, {size}' if w > 0 else f"Can't show this picture, {size}")
+            if links: text += f'\n<a href="{esc(links[0])}">{esc(links[0])}</a>\n{left(self.links[os.path.basename(path)][1])}'
+            else: text += '\nOnly on this PC'
+        else: text = f'<b>{len(paths)} pictures selected</b>\n{len(links)} with a link' if paths else 'Select a picture.\nHold Ctrl to select several.'
+        self.info.set_markup(text)
+        if not self.message_id: self.say(None)
+
+    def draw_big(self, area, cr):
+        paths = self.selected(); w, h = area.get_allocated_width(), area.get_allocated_height()
+        cr.set_source_rgb(0, .5, .5); cr.paint()
+        if not paths: return
+        key = (paths[0], w, h, self.known.get(paths[0]))
+        if not self.big or self.big[0] != key: self.big = (key, load(paths[0], max(w - 12, 1), max(h - 12, 1)) or self.broken)
+        p = self.big[1]
+        if p: Gdk.cairo_set_source_pixbuf(cr, p, (w - p.get_width()) // 2, (h - p.get_height()) // 2); cr.paint()
+
+    # --- messages ---
+
+    def say(self, text, seconds=6):
+        if self.message_id: GLib.source_remove(self.message_id); self.message_id = 0
+        n, up = len(self.store), len(self.busy)
+        if up and not text: return self.status.set_text(f"Uploading {up} picture{'s' if up != 1 else ''}...")
+        self.status.set_text(text or f"{n} picture{'s' if n != 1 else ''}. Drag a picture into a chat to send the file itself."); self.status.set_tooltip_text(text)
+        if text: self.message_id = GLib.timeout_add_seconds(seconds, self.say_end)
+
+    def say_end(self): self.message_id = 0; self.say(None); return False
+
+    def keep_changed(self, combo, save=True):
+        k = combo.get_active_id()
+        if save: set_keep(k)
+        self.hint.set_text("Anyone with the link can see it. You can't delete it later." if KEEP[k][1] is None else 'Anyone with the link can see it until it expires.')
+        self.hint.set_tooltip_text(self.hint.get_text())
+
+    # --- actions ---
+
+    def copy_text(self, text): Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1); self.copied = {'text': text}
+
+    def copy_path(self):
+        paths = self.selected()
+        if not paths: return
+        self.copy_text(paths[0] if len(paths) == 1 else ' '.join(map(shlex.quote, paths)))
+        self.say('Path copied: ' + paths[0] if len(paths) == 1 else f'{len(paths)} paths copied.')
+
+    def copy_picture(self):
+        paths = self.selected()
+        if len(paths) != 1: return
+        try: pix = GdkPixbuf.Pixbuf.new_from_file(paths[0])
+        except GLib.Error as e: return self.say(f"Can't read the picture: {e.message}")
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_image(pix); self.copied = {'picture': paths[0]}; self.say('Picture copied.')
+
+    def copy_link(self):
+        links = self.live_links(self.selected())
+        if links: self.copy_text('\n'.join(links)); self.say('Link copied: ' + links[0] if len(links) == 1 else f'{len(links)} links copied.')
+
+    def upload(self):
+        paths = [p for p in self.selected() if p not in self.busy]
+        if not paths: return
+        if not shutil.which('curl'): return self.say('curl is missing (Debian: apt install curl)')
+        self.busy.update(paths); keep = self.keep.get_active_id()
+        self.spin.show(); self.spin.start(); self.say(None); self.rescan()
+        def work():
+            done, errors = [], []
+            for p in paths:
+                link, err = upload(p, keep); (done if link else errors).append(link or err)
+                GLib.idle_add(self.one_done, p)
+            GLib.idle_add(self.all_done, done, errors)
+        threading.Thread(target=work, daemon=True).start()
+
+    def one_done(self, path): self.busy.discard(path); self.rescan(); return False
+
+    def all_done(self, links, errors):
+        self.done += links; self.failed += errors
+        if self.busy: return False                   # another upload is still running: copy all links together
+        links, errors, self.done, self.failed = self.done, self.failed, [], []
+        self.spin.stop(); self.spin.hide()
+        if links: self.copy_text('\n'.join(links))
+        if self.closed:
+            title = 'Upload failed' if errors else 'Link copied' if len(links) == 1 else f'{len(links)} links copied'
+            threading.Thread(target=notify, args=(title, '\n'.join(links + errors), 'dialog-error' if errors else 'shot-link', 8000)).start()
+            self.hand_over(); self.destroy(); return False
+        ok = ('Uploaded. Link copied: ' + links[0]) if len(links) == 1 else f'{len(links)} uploaded, all links copied.' if links else ''
+        self.say(' '.join(filter(None, [ok, ('Upload failed. ' if len(errors) == 1 and not links else f'{len(errors)} failed. ') + errors[0] if errors else ''])), 20 if errors else 8)
+        return False
+
+    def open(self):
+        for p in self.selected()[:10]:
+            try: Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(p), None)
+            except GLib.Error as e: self.say(f"Can't open it: {e.message}")
+
+    def follow(self, _label, uri): Gio.AppInfo.launch_default_for_uri(uri, None); return True
+
+    def delete(self):
+        paths = self.selected(); gone = 0
+        if any(p in self.busy for p in paths): return self.say('Wait until the upload has finished.')
+        online = len(self.live_links(paths))
+        for p in paths:
+            try: Gio.File.new_for_path(p).trash(None); gone += 1
+            except GLib.Error as e: self.say(f"Can't delete it: {e.message}"); break
+        if not gone: return
+        self.rescan()
+        if gone == len(paths): self.say(f"{gone} moved to the Trash." + (' Links that were uploaded stay online.' if online else ''))
+
+    def take(self):
+        """Hides the window, so it isn't in the picture, and comes back with the new one selected."""
+        if self.capturing: return
+        self.capturing = True; self.hide()
+        def start():
+            try: p = Gio.Subprocess.new([sys.executable, SELF, '--capture-quiet'], Gio.SubprocessFlags.STDOUT_PIPE)
+            except GLib.Error as e: self.capturing = False; self.present(); self.say(e.message); return False
+            p.wait_async(None, done); return False
+        def done(p, result):
+            p.wait_finish(result); self.rescan(); self.capturing = False; self.refresh(); self.present()
+            if p.get_if_exited() and p.get_exit_status() == 0 and p.get_stdout_pipe().read_bytes(1).get_size(): self.say('Path copied.')
+        GLib.timeout_add(350, start)
+
+    # --- window ---
+
+    def right_click(self, view, event):
+        if event.button != 3: return False
+        at = view.get_path_at_pos(int(event.x), int(event.y))
+        if at and not view.path_is_selected(at): view.unselect_all(); view.select_path(at); view.set_cursor(at, None, False)
+        self.menu.popup_at_pointer(event); return True
+
+    def menu_key(self, view): self.menu.popup_at_widget(view, Gdk.Gravity.CENTER, Gdk.Gravity.CENTER, None); return True
+
+    def closing(self, *_):
+        """Uploads finish in the background, and the window goes away afterwards."""
+        if self.busy: self.closed = True; self.hide(); return True
+        self.hand_over(); return False
+
+    def hand_over(self):
+        """What was copied has to survive the window."""
+        if own_clipboard() and getattr(self, 'copied', None):
+            kind, value = next(iter(self.copied.items()))
+            hold_clipboard(kind, value)
+
+    def stop(self, _):
+        self.gone = True; self.monitor.cancel()
+        for i in (self.rescan_id, self.message_id, self.minute_id):
+            if i: GLib.source_remove(i)
+        self.rescan_id = self.message_id = 0
+
+    def show_again(self): self.closed = False; self.present()
+
+def app():
+    a = Gtk.Application(application_id='io.github.h_experience.shotlink')
+    GLib.set_prgname('shot-link'); GLib.set_application_name('Screenshots')
+    a.connect('activate', lambda a: (a.get_windows() or [Window(a)])[0].show_again())
+    return a.run([])
+
+def main(args):
+    os.makedirs(DIR, exist_ok=True)
+    if not args: return cmd_capture()
+    if args == ['--app']: return app()
+    if args == ['--capture-quiet']: return cmd_capture(quiet=True)
+    if len(args) == 2 and args[0] in ('--hold-text', '--hold-picture'): return cmd_hold(args[0][7:], args[1])
+    if len(args) == 2 and args[0] in ('--upload', '--copy'):
+        path = os.path.abspath(args[1])
+        if not os.path.isfile(path): fail(f'no such file: {path}')
+        return cmd_upload(path) if args[0] == '--upload' else hold_clipboard('picture', path)
+    sys.exit(__doc__)
+
+if __name__ == '__main__': sys.exit(main(sys.argv[1:]))

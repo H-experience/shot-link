@@ -1,10 +1,10 @@
 # shot-link
 
-ShareX-style screenshots for Linux (Xfce, X11): press a key, drag a region, and a link to the picture is in your clipboard. No account needed.
+ShareX-style screenshots for Linux (Xfce, X11): press a key, drag a region, and the **file path** is in your clipboard, ready to paste into a terminal, an editor or a chat with an AI. Nothing leaves your PC.
 
-It is one small Python script around `xfce4-screenshooter` and `curl`.
+When you do want to share one, the **Screenshots** window shows your recent pictures and uploads only the ones you pick. No account needed.
 
-> **Screenshots are uploaded to a public file host.** Anyone who has the link can open the picture. Don't use it for anything private.
+![The Screenshots window, with demo pictures](docs/window.png)
 
 ## Install
 
@@ -13,42 +13,63 @@ Debian, Ubuntu, Mint:
 ```sh
 sudo apt install xfce4-screenshooter curl python3-gi gir1.2-gtk-3.0 libnotify-bin
 git clone https://github.com/H-experience/shot-link.git
-install -Dm755 shot-link/shot-link ~/.local/bin/shot-link
+cd shot-link && ./install.sh
 ```
 
-Then give it a key. In Xfce: **Settings > Keyboard > Application Shortcuts > Add**, enter the full path (for example `/home/you/.local/bin/shot-link`) and press the keys you want, such as Ctrl+Shift+4.
+Then give it a key: **Settings > Keyboard > Application Shortcuts > Add**, enter the full path (for example `/home/you/.local/bin/shot-link`) and press the keys you want, such as Ctrl+Shift+4. The window is in the menu as **Screenshots**.
 
-## Use
+`./install.sh --remove` takes it out again and leaves your pictures alone.
+
+> **Updating from the first version?** The key used to upload every screenshot straight away. Now it only saves it and copies the path. `shot-link FILE` is now `shot-link --upload FILE`.
+
+## The Screenshots window
+
+| Button | Key | What it does |
+|---|---|---|
+| New screenshot | Ctrl+N | hides the window and lets you drag a region |
+| Upload | Ctrl+U | uploads the selected pictures and copies the links |
+| Copy link | Ctrl+L | copies links that still work |
+| Copy path | Ctrl+C | copies the file path |
+| Copy picture | Ctrl+Shift+C | copies the picture itself |
+| Open | Enter | opens it in your picture viewer |
+| Delete | Del | moves it to the Trash |
+
+If you close the window during an upload, it finishes in the background and copies the link.
+
+You can also drag pictures from the window straight into a chat or a folder.
+
+## In a terminal
 
 ```sh
-shot-link             # drag a region, Esc cancels
-shot-link picture.png # upload an existing picture
+shot-link                      # drag a region, Esc cancels
+shot-link --app                # the window
+shot-link --upload picture.png # upload, link in the clipboard
+shot-link --copy picture.png   # copy the picture itself
 ```
 
-- The link is copied to the clipboard and shown in a notification.
-- Every screenshot also stays on your PC in `~/Pictures/Screenshots`. The links are listed in `links.txt` there.
-- If the upload fails, the picture itself is copied to the clipboard instead.
+## Where uploads go
 
-## How long links live
+> **Anyone who has the link can open the picture.** Don't upload anything private.
 
-The default is 72 hours. To change it, write one of `1h`, `12h`, `24h`, `72h` or `forever` into the settings file:
+You choose in the window:
 
-```sh
-mkdir -p ~/.config/shot-link
-echo 24h > ~/.config/shot-link/keep
-```
+| Service | Link works for | |
+|---|---|---|
+| [Litterbox](https://litterbox.catbox.moe) | 1 hour, 12 hours, 1 day or 3 days | deletes the picture by itself; 3 days is the default |
+| [tmpfiles.org](https://tmpfiles.org) | 2 days | deletes the picture by itself; the link opens a page with the picture |
+| [Catbox](https://catbox.moe) | forever | **you can't delete it** afterwards |
 
-For a single screenshot: `SHOT_KEEP=1h shot-link`
+They are not run by this project, and their rules apply to what you upload. The file's own name is not sent.
 
-- `1h` to `72h` use [Litterbox](https://litterbox.catbox.moe), which deletes the picture by itself.
-- `forever` uses [Catbox](https://catbox.moe). Uploads made without an account **can't be deleted by you** afterwards.
+The choice is stored in `~/.config/shot-link/keep` as `1h`, `12h`, `24h`, `72h`, `tmpfiles` or `forever`. For a single upload: `SHOT_KEEP=1h shot-link --upload picture.png`
 
-Both are run by Catbox, not by this project. Their rules apply to what you upload.
+Pictures are kept in `~/Pictures/Screenshots`. The links are listed in `links.txt` there.
 
 ## Limits
 
 - Made for and used on Xfce with X11. It isn't made for Wayland.
 - Pictures only, no video or GIF recording.
+- WebP pictures only show a preview if your system can read them. Uploading them works either way.
 
 ## License
 
